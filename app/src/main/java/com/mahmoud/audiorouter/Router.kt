@@ -9,6 +9,7 @@ import android.os.IBinder
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Modifier
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -99,23 +100,107 @@ object Router {
 
     private val strategyCls: Class<*> by lazy { Class.forName("android.media.audiopolicy.AudioProductStrategy") }
 
-    private fun allStrategies(): List<Any> {
-        val list = strategyCls.getMethod("getAudioProductStrategies").invoke(null) as List<*>
-        return list.filterNotNull()
+    /** A strategy known only by id/name, used when the framework refuses to list its strategies. */
+    private class Strat(val id: Int, val name: String)
+
+    /** The strategy ids seen on this phone (Android 16) before the Android 17 update. Last-resort fallback only. */
+    private val knownStrategies: List<Strat> = listOf(
+        Strat(0, "STRATEGY_PHONE"), Strat(1, "STRATEGY_SONIFICATION"),
+        Strat(2, "STRATEGY_ENFORCED_AUDIBLE"), Strat(3, "STRATEGY_ACCESSIBILITY"),
+        Strat(4, "STRATEGY_SONIFICATION_RESPECTFUL"), Strat(5, "STRATEGY_MEDIA"),
+        Strat(6, "STRATEGY_DTMF"), Strat(7, "STRATEGY_TRANSMITTED_THROUGH_SPEAKER"),
+        Strat(8, "STRATEGY_CALL_ASSISTANT"), Strat(9, "STRATEGY_REROUTING"),
+        Strat(10, "STRATEGY_PATCH")
+    )
+
+    @Volatile
+    private var strategySource = "؟"
+
+    /** Finds a static no-argument method returning a List whose name mentions "Strateg", on the given class. */
+    private fun listViaStaticMethod(cls: Class<*>): List<Any>? {
+        for (m in cls.declaredMethods) {
+            if (!Modifier.isStatic(m.modifiers) || m.parameterTypes.isNotEmpty()) continue
+            if (!List::class.java.isAssignableFrom(m.returnType)) continue
+            if (!m.name.contains("Strateg", ignoreCase = true)) continue
+            try {
+                m.isAccessible = true
+                val list = (m.invoke(null) as? List<*>)?.filterNotNull().orEmpty()
+                if (list.isNotEmpty() && strategyCls.isInstance(list.first())) {
+                    strategySource = "${cls.simpleName}.${m.name}"
+                    return list
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return null
     }
 
-    private fun strategyId(s: Any): Int = strategyCls.getMethod("getId").invoke(s) as Int
+    /** The framework's own strategy objects. Tries several places, because Android moves this method around. */
+    private fun frameworkStrategies(): List<Any> {
+        listViaStaticMethod(strategyCls)?.let { return it }
+        listViaStaticMethod(AudioManager::class.java)?.let { return it }
+        try {
+            val sys = Class.forName("android.media.AudioSystem")
+            val out = ArrayList<Any>()
+            sys.getMethod("listAudioProductStrategies", ArrayList::class.java).invoke(null, out)
+            if (out.isNotEmpty() && strategyCls.isInstance(out.first())) {
+                strategySource = "AudioSystem.listAudioProductStrategies"
+                return out
+            }
+        } catch (_: Throwable) {
+        }
+        throw NoSuchMethodException("لا توجد دالة تسرد مسارات الصوت في هذا الإصدار من أندرويد")
+    }
 
-    private fun strategyName(s: Any): String = try {
-        strategyCls.getMethod("getName").invoke(s) as String
+    private fun allStrategies(): List<Any> = try {
+        frameworkStrategies()
     } catch (_: Throwable) {
-        "?"
+        strategySource = "احتياطي: أرقام ثابتة"
+        knownStrategies
     }
+
+    private fun strategyId(s: Any): Int =
+        if (s is Strat) s.id else strategyCls.getMethod("getId").invoke(s) as Int
+
+    private fun strategyName(s: Any): String =
+        if (s is Strat) s.name else try {
+            strategyCls.getMethod("getName").invoke(s) as String
+        } catch (_: Throwable) {
+            "?"
+        }
 
     private fun strategyFor(usage: Int): Any? {
         val aa = AudioAttributes.Builder().setUsage(usage).build()
-        val m = strategyCls.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
-        return allStrategies().firstOrNull { m.invoke(it, aa) as Boolean }
+
+        // 1) the framework's own strategy list
+        try {
+            val m = strategyCls.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
+            val hit = frameworkStrategies().firstOrNull { m.invoke(it, aa) as Boolean }
+            if (hit != null) return hit
+        } catch (_: Throwable) {
+        }
+
+        // 2) ask the audio system directly which strategy serves these attributes
+        try {
+            val sys = Class.forName("android.media.AudioSystem")
+            val id = sys.getMethod(
+                "getProductStrategyFromAudioAttributes",
+                AudioAttributes::class.java, Boolean::class.javaPrimitiveType
+            ).invoke(null, aa, true) as Int
+            if (id >= 0) return knownStrategies.firstOrNull { it.id == id } ?: Strat(id, "STRATEGY_$id")
+        } catch (_: Throwable) {
+        }
+
+        // 3) last resort: the ids this phone used before the update
+        val id = when (usage) {
+            AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_ASSISTANCE_SONIFICATION -> 5
+            AudioAttributes.USAGE_VOICE_COMMUNICATION -> 0
+            AudioAttributes.USAGE_NOTIFICATION_RINGTONE, AudioAttributes.USAGE_ALARM -> 1
+            AudioAttributes.USAGE_NOTIFICATION -> 4
+            else -> return null
+        }
+        val k = knownStrategies.first { it.id == id }
+        return Strat(k.id, k.name + " (احتياطي)")
     }
 
     private fun unwrap(e: Throwable): Throwable = if (e is InvocationTargetException) (e.cause ?: e) else e
@@ -187,6 +272,9 @@ object Router {
             val speaker = attrs(TYPE_SPEAKER, "")
             val earpiece = attrs(TYPE_EARPIECE, "")
 
+            allStrategies() // only to learn where the strategy list comes from
+            r.line("مصدر قائمة المسارات: $strategySource")
+
             // One strategy can serve several usages (ringtone + alarm, or even media + system sounds).
             // The sounds the switch controls (media, calls) win, so they can never be forced to the speaker
             // by an unrelated sound sharing their strategy.
@@ -230,6 +318,18 @@ object Router {
                     else r.fail("$label ← $where (رمز الحالة $status)")
                 } catch (t: Throwable) {
                     r.fail("$label: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}")
+                }
+            }
+
+            // Verification: what the system will really use now (type 23 = hearing aid, 2 = phone speaker).
+            val am = ctx.getSystemService(AudioManager::class.java)
+            for (rule in rules(ctx)) {
+                try {
+                    val devs = am.getAudioDevicesForAttributes(
+                        AudioAttributes.Builder().setUsage(rule.usage).build()
+                    )
+                    r.line("  تحقق ${rule.label}: " + if (devs.isEmpty()) "لا شيء" else devs.joinToString { "type=${it.type}" })
+                } catch (_: Throwable) {
                 }
             }
         } catch (t: Throwable) {
@@ -293,7 +393,9 @@ object Router {
         }
         sb.appendLine("== Strategies ==")
         try {
-            allStrategies().forEach { sb.appendLine("id=${strategyId(it)} name=${strategyName(it)}") }
+            val list = allStrategies()
+            sb.appendLine("المصدر: $strategySource")
+            list.forEach { sb.appendLine("id=${strategyId(it)} name=${strategyName(it)}") }
         } catch (t: Throwable) {
             sb.appendLine("error: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}")
         }
