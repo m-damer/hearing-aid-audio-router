@@ -380,7 +380,26 @@ object Router {
     } catch (t: Throwable) {
         "تعذّر سرد الطرق: ${t.message}"
     }
-
+    /** Runs `dumpsys audio` as the shell user through Shizuku and keeps only the routing-related lines. */
+    private fun systemDump(): String {
+        if (!permissionGranted()) return "Shizuku غير جاهز"
+        return try {
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
+            )
+            m.isAccessible = true
+            val p = m.invoke(null, arrayOf("sh", "-c", "dumpsys audio"), null, null) as Process
+            val text = p.inputStream.bufferedReader().readText()
+            p.waitFor()
+            val re = Regex("communication|preferred|owner|speakerphone|hearing", RegexOption.IGNORE_CASE)
+            val lines = text.lines().filter { re.containsMatchIn(it) }
+            lines.take(160).joinToString("\n") { it.trim().take(220) } +
+                if (lines.size > 160) "\n... (${lines.size - 160} سطراً إضافياً)" else ""
+        } catch (t: Throwable) {
+            "تعذّر: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}"
+        }
+    }
+    
     /** A report the user can copy and send back for debugging. */
     fun diagnostics(ctx: Context): String {
         val sb = StringBuilder()
@@ -440,6 +459,18 @@ object Router {
         } catch (t: Throwable) {
             sb.appendLine("error: ${t.javaClass.simpleName}: ${t.message}")
         }
+                sb.appendLine("== حالة الصوت الآن ==")
+        try {
+            val am = ctx.getSystemService(AudioManager::class.java)
+            sb.appendLine("mode=${am.mode} (0 عادي، 2 مكالمة هاتف، 3 مكالمة تطبيق)")
+            sb.appendLine("communicationDevice=" + (am.communicationDevice?.let { "type=${it.type}" } ?: "لا شيء"))
+            sb.appendLine("متاحة للمكالمات: " + am.availableCommunicationDevices.joinToString { "type=${it.type}" })
+        } catch (t: Throwable) {
+            sb.appendLine("error: ${t.javaClass.simpleName}: ${t.message}")
+        }
+        sb.appendLine("== dumpsys audio (مفلتر) ==")
+        sb.appendLine(systemDump())
+        
         sb.appendLine("== IAudioService ==")
         sb.appendLine(listPreferredMethods())
         sb.appendLine("== Android ==")
