@@ -12,8 +12,8 @@ android {
         minSdk = 31
         // 34 on purpose: avoids forced edge-to-edge layout on Android 15+/16
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.1.2"
+        versionCode = 6
+        versionName = "1.1.3"
     }
 
     // A fixed keystore, so every build has the same signature and can be installed over the previous one.
