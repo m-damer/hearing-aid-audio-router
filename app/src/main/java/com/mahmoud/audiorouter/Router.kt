@@ -305,6 +305,15 @@ object Router {
                             r.line("• $label ← لا توجد سماعة ظاهرة، تُرك التوجيه الافتراضي")
                             continue
                         }
+
+                                                target == Target.HEARING && label == "المكالمات" -> {
+                            // أندرويد 17: تثبيت المكالمات على السماعة يرسلها إلى الجوال،
+                            // والوضع الافتراضي يستخدم السماعة أصلاً، فنزيل التثبيت فقط.
+                            clearPreferred(svc, id)
+                            r.line("✓ $label ← الوضع الافتراضي (يستخدم السماعة)")
+                            continue
+                        }
+                                                
                         target == Target.HEARING -> setPreferred(svc, id, hearingAttrs)
                         target == Target.EARPIECE -> setPreferred(svc, id, listOf(earpiece))
                         else -> setPreferred(svc, id, listOf(speaker))
