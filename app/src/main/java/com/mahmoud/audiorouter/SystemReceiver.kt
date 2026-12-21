@@ -1,5 +1,6 @@
 package com.mahmoud.audiorouter
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -7,7 +8,6 @@ import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.app.Notification
 
 /** Re-applies the routing when a Bluetooth device connects, and reminds you to restart Shizuku after boot. */
 class SystemReceiver : BroadcastReceiver() {
@@ -16,12 +16,15 @@ class SystemReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread {
             try {
-                when (intent.action) {
-                    Intent.ACTION_BOOT_COMPLETED -> {
-                        // Shizuku never survives a reboot without root, so the realistic outcome here is a reminder.
-                        if (Router.awaitBinder(4000)) Router.applyAll(app) else Notifier.remindStartShizuku(app)
+                // Until the user has acted once, the app never touches the routing by itself.
+                if (Prefs.armed(app)) {
+                    when (intent.action) {
+                        Intent.ACTION_BOOT_COMPLETED -> {
+                            // Shizuku never survives a reboot without root, so the realistic outcome is a reminder.
+                            if (Router.awaitBinder(4000)) Router.applyAll(app) else Notifier.remindStartShizuku(app)
+                        }
+                        BluetoothDevice.ACTION_ACL_CONNECTED -> onBluetoothConnected(app, intent)
                     }
-                    BluetoothDevice.ACTION_ACL_CONNECTED -> onBluetoothConnected(app, intent)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -46,7 +49,12 @@ private fun onBluetoothConnected(app: Context, intent: Intent) {
     }
     if (Router.hearingDevices(app).isEmpty()) return // some other Bluetooth device connected
 
-    if (Router.awaitBinder(1500)) Router.applyAll(app)
+    if (Router.awaitBinder(1500)) {
+        Router.applyAll(app)
+        // Android itself clears the calls pin while the hearing aid connects, so apply once more shortly after.
+        Thread.sleep(3000)
+        Router.applyAll(app)
+    }
     if (Prefs.volumeEnabled(app)) Volume.applyStart(app)
 }
 
