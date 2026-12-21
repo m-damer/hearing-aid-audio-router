@@ -9,21 +9,35 @@ import android.os.IBinder
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import java.lang.reflect.InvocationTargetException
-import java.lang.reflect.Modifier
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * Sets a preferred output device per audio "product strategy" (media, phone call, ringtone/alarm, notification...)
- * by calling the hidden IAudioService through Shizuku. This is the same mechanism Android's own
- * "hearing device audio routing" setting uses.
+ * Routes media and calls by pinning a preferred output device on the right audio "strategy".
+ * Strategy ids differ between Android versions (on this phone's Android 17 calls are 1, not 0),
+ * so they are discovered from the system instead of being hard-coded.
+ * Notifications, ringtones and alarms are left to Android's own "Hearing devices" setting.
  */
 object Router {
     private const val ROLE_OUTPUT = 2
     private const val TYPE_EARPIECE = 1
     private const val TYPE_SPEAKER = 2
 
-    enum class Target { HEARING, EARPIECE, SPEAKER }
+    const val K_DEFAULT = "default"
+    const val K_HEARING = "hearing"
+    const val K_SPEAKER = "speaker"
+    const val K_EARPIECE = "earpiece"
+
+    /** Used only if both the system and the probe fail to name a strategy (values inferred on this phone's Android 17). */
+    private const val FALLBACK_MEDIA = 0
+    private const val FALLBACK_CALLS = 1
+
+    /** Android's own hearing-device settings use these two strategies (seen in dumpsys): never probe them. */
+    private val SKIP_IDS = setOf(2, 3)
+
+    enum class Category { MEDIA, CALLS }
+
+    class Option(val key: String, val label: String)
 
     class Report {
         private val sb = StringBuilder()
@@ -78,6 +92,19 @@ object Router {
         }
     }
 
+    fun typeName(t: Int): String = when (t) {
+        1 -> "سماعة الأذن"
+        2 -> "مكبر الجوال"
+        3, 4 -> "سماعة سلكية"
+        7 -> "بلوتوث (مكالمات)"
+        8 -> "بلوتوث (وسائط)"
+        18 -> "هاتف"
+        22 -> "USB"
+        23 -> "السماعة الطبية"
+        26 -> "بلوتوث LE"
+        else -> "نوع $t"
+    }
+
     private fun attrs(type: Int, address: String): Any {
         val cls = Class.forName("android.media.AudioDeviceAttributes")
         val ctor = cls.getConstructor(
@@ -88,6 +115,51 @@ object Router {
         return ctor.newInstance(ROLE_OUTPUT, type, address)
     }
 
+    private fun describe(a: Any?): String {
+        if (a == null) return "؟"
+        return try {
+            val type = a.javaClass.getMethod("getType").invoke(a) as Int
+            val addr = a.javaClass.getMethod("getAddress").invoke(a) as String
+            if (addr.isEmpty()) typeName(type) else "${typeName(type)} $addr"
+        } catch (_: Throwable) {
+            a.toString()
+        }
+    }
+
+    /** The output types the system would use right now for a kind of sound. */
+    fun effectiveTypes(ctx: Context, usage: Int): List<Int> = try {
+        val am = ctx.getSystemService(AudioManager::class.java)
+        am.getAudioDevicesForAttributes(AudioAttributes.Builder().setUsage(usage).build()).map { it.type }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    fun effectiveText(ctx: Context, usage: Int): String {
+        val t = effectiveTypes(ctx, usage)
+        return if (t.isEmpty()) "لا شيء" else t.joinToString { typeName(it) }
+    }
+
+    /** The dropdown entries. The first one is the recommended choice for that category. */
+    fun options(ctx: Context, cat: Category): List<Option> {
+        val hearingPresent = hearingDevices(ctx).isNotEmpty()
+        val def = Option(K_DEFAULT, "افتراضي (يتبع النظام)")
+        val hear = Option(K_HEARING, if (hearingPresent) "السماعة الطبية" else "السماعة الطبية (غير متصلة الآن)")
+        val spk = Option(K_SPEAKER, "مكبر الجوال")
+        val ear = Option(K_EARPIECE, "سماعة الأذن")
+        val list = ArrayList<Option>()
+        if (cat == Category.MEDIA) list.addAll(listOf(def, hear, spk, ear)) else list.addAll(listOf(hear, def, ear, spk))
+        val am = ctx.getSystemService(AudioManager::class.java)
+        for (d in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            val t = d.type
+            if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || t == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
+                t == AudioDeviceInfo.TYPE_TELEPHONY || t == AudioDeviceInfo.TYPE_HEARING_AID ||
+                t == AudioDeviceInfo.TYPE_BLE_HEADSET
+            ) continue
+            list.add(Option("dev:$t:${d.address}", "${typeName(t)} ${d.productName}".trim()))
+        }
+        return list
+    }
+
     // ---------- Hidden API plumbing ----------
 
     private fun audioService(): Any {
@@ -96,111 +168,6 @@ object Router {
         val wrapped = ShizukuBinderWrapper(binder)
         val stub = Class.forName("android.media.IAudioService\$Stub")
         return stub.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)!!
-    }
-
-    private val strategyCls: Class<*> by lazy { Class.forName("android.media.audiopolicy.AudioProductStrategy") }
-
-    /** A strategy known only by id/name, used when the framework refuses to list its strategies. */
-    private class Strat(val id: Int, val name: String)
-
-    /** The strategy ids seen on this phone (Android 16) before the Android 17 update. Last-resort fallback only. */
-    private val knownStrategies: List<Strat> = listOf(
-        Strat(0, "STRATEGY_PHONE"), Strat(1, "STRATEGY_SONIFICATION"),
-        Strat(2, "STRATEGY_ENFORCED_AUDIBLE"), Strat(3, "STRATEGY_ACCESSIBILITY"),
-        Strat(4, "STRATEGY_SONIFICATION_RESPECTFUL"), Strat(5, "STRATEGY_MEDIA"),
-        Strat(6, "STRATEGY_DTMF"), Strat(7, "STRATEGY_TRANSMITTED_THROUGH_SPEAKER"),
-        Strat(8, "STRATEGY_CALL_ASSISTANT"), Strat(9, "STRATEGY_REROUTING"),
-        Strat(10, "STRATEGY_PATCH")
-    )
-
-    @Volatile
-    private var strategySource = "؟"
-
-    /** Finds a static no-argument method returning a List whose name mentions "Strateg", on the given class. */
-    private fun listViaStaticMethod(cls: Class<*>): List<Any>? {
-        for (m in cls.declaredMethods) {
-            if (!Modifier.isStatic(m.modifiers) || m.parameterTypes.isNotEmpty()) continue
-            if (!List::class.java.isAssignableFrom(m.returnType)) continue
-            if (!m.name.contains("Strateg", ignoreCase = true)) continue
-            try {
-                m.isAccessible = true
-                val list = (m.invoke(null) as? List<*>)?.filterNotNull().orEmpty()
-                if (list.isNotEmpty() && strategyCls.isInstance(list.first())) {
-                    strategySource = "${cls.simpleName}.${m.name}"
-                    return list
-                }
-            } catch (_: Throwable) {
-            }
-        }
-        return null
-    }
-
-    /** The framework's own strategy objects. Tries several places, because Android moves this method around. */
-    private fun frameworkStrategies(): List<Any> {
-        listViaStaticMethod(strategyCls)?.let { return it }
-        listViaStaticMethod(AudioManager::class.java)?.let { return it }
-        try {
-            val sys = Class.forName("android.media.AudioSystem")
-            val out = ArrayList<Any>()
-            sys.getMethod("listAudioProductStrategies", ArrayList::class.java).invoke(null, out)
-            if (out.isNotEmpty() && strategyCls.isInstance(out.first())) {
-                strategySource = "AudioSystem.listAudioProductStrategies"
-                return out
-            }
-        } catch (_: Throwable) {
-        }
-        throw NoSuchMethodException("لا توجد دالة تسرد مسارات الصوت في هذا الإصدار من أندرويد")
-    }
-
-    private fun allStrategies(): List<Any> = try {
-        frameworkStrategies()
-    } catch (_: Throwable) {
-        strategySource = "احتياطي: أرقام ثابتة"
-        knownStrategies
-    }
-
-    private fun strategyId(s: Any): Int =
-        if (s is Strat) s.id else strategyCls.getMethod("getId").invoke(s) as Int
-
-    private fun strategyName(s: Any): String =
-        if (s is Strat) s.name else try {
-            strategyCls.getMethod("getName").invoke(s) as String
-        } catch (_: Throwable) {
-            "?"
-        }
-
-    private fun strategyFor(usage: Int): Any? {
-        val aa = AudioAttributes.Builder().setUsage(usage).build()
-
-        // 1) the framework's own strategy list
-        try {
-            val m = strategyCls.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
-            val hit = frameworkStrategies().firstOrNull { m.invoke(it, aa) as Boolean }
-            if (hit != null) return hit
-        } catch (_: Throwable) {
-        }
-
-        // 2) ask the audio system directly which strategy serves these attributes
-        try {
-            val sys = Class.forName("android.media.AudioSystem")
-            val id = sys.getMethod(
-                "getProductStrategyFromAudioAttributes",
-                AudioAttributes::class.java, Boolean::class.javaPrimitiveType
-            ).invoke(null, aa, true) as Int
-            if (id >= 0) return knownStrategies.firstOrNull { it.id == id } ?: Strat(id, "STRATEGY_$id")
-        } catch (_: Throwable) {
-        }
-
-        // 3) last resort: the ids this phone used before the update
-        val id = when (usage) {
-            AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_ASSISTANCE_SONIFICATION -> 5
-            AudioAttributes.USAGE_VOICE_COMMUNICATION -> 0
-            AudioAttributes.USAGE_NOTIFICATION_RINGTONE, AudioAttributes.USAGE_ALARM -> 1
-            AudioAttributes.USAGE_NOTIFICATION -> 4
-            else -> return null
-        }
-        val k = knownStrategies.first { it.id == id }
-        return Strat(k.id, k.name + " (احتياطي)")
     }
 
     private fun unwrap(e: Throwable): Throwable = if (e is InvocationTargetException) (e.cause ?: e) else e
@@ -228,27 +195,162 @@ object Router {
         }
     }
 
-    // ---------- Rules ----------
-
-    /** primary = the sounds the switch controls (media, calls). They win if a strategy is shared with other sounds. */
-    private class Rule(val label: String, val usage: Int, val target: Target, val primary: Boolean)
-
-    private fun rules(ctx: Context): List<Rule> {
-        val hearing = Prefs.toHearing(ctx)
-        val media = if (hearing) Target.HEARING else Target.SPEAKER
-        val call = if (hearing) Target.HEARING else Target.EARPIECE
-        return listOf(
-            Rule("الوسائط", AudioAttributes.USAGE_MEDIA, media, true),
-            Rule("المكالمات", AudioAttributes.USAGE_VOICE_COMMUNICATION, call, true),
-            Rule("نغمة الرنين", AudioAttributes.USAGE_NOTIFICATION_RINGTONE, Target.SPEAKER, false),
-            Rule("المنبهات", AudioAttributes.USAGE_ALARM, Target.SPEAKER, false),
-            Rule("الإشعارات", AudioAttributes.USAGE_NOTIFICATION, Target.SPEAKER, false),
-            Rule("أصوات النظام", AudioAttributes.USAGE_ASSISTANCE_SONIFICATION, Target.SPEAKER, false)
+    /** Runs a shell command as the shell user through Shizuku. */
+    private fun runShell(cmd: String): String {
+        val m = Shizuku::class.java.getDeclaredMethod(
+            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
         )
+        m.isAccessible = true
+        val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+        val text = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        return text
     }
 
-    /** Applies the saved rules. Safe to call repeatedly. */
-    fun applyAll(ctx: Context): Report {
+    // ---------- Discovering the real strategy ids ----------
+
+    /**
+     * Finds which strategy ids serve calls and media on this phone. Takes a few seconds and briefly
+     * changes the routing while probing, so call it from a background thread, never during a call.
+     */
+    fun discover(ctx: Context): Report {
+        val r = Report()
+        if (!permissionGranted()) {
+            r.fail("Shizuku غير جاهز")
+            return r
+        }
+        try {
+            val svc = audioService()
+
+            // 1) The system states its own calls strategy.
+            var callsId = -1
+            try {
+                val dump = runShell("dumpsys audio")
+                val m = Regex("mCommunicationStrategyId:\\s*(\\d+)").find(dump)
+                if (m != null) callsId = m.groupValues[1].toInt()
+            } catch (_: Throwable) {
+            }
+
+            // 2) Remove stale pins (including wrong ones set by older versions of this app), then probe.
+            for (id in 0..15) {
+                if (id in SKIP_IDS) continue
+                try {
+                    clearPreferred(svc, id)
+                } catch (_: Throwable) {
+                }
+            }
+            Thread.sleep(400)
+
+            val baseMedia = effectiveTypes(ctx, AudioAttributes.USAGE_MEDIA)
+            val baseCalls = effectiveTypes(ctx, AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            val used = baseMedia + baseCalls
+            val probeType = when {
+                TYPE_SPEAKER !in used -> TYPE_SPEAKER
+                TYPE_EARPIECE !in used -> TYPE_EARPIECE
+                else -> -1
+            }
+
+            var mediaId = -1
+            var probedCalls = -1
+            if (probeType < 0) {
+                r.line("تعذّر الفحص التجريبي الآن")
+            } else {
+                for (id in 0..15) {
+                    if (id in SKIP_IDS) continue
+                    if (mediaId >= 0 && (callsId >= 0 || probedCalls >= 0)) break
+                    val accepted = try {
+                        setPreferred(svc, id, listOf(attrs(probeType, ""))) == 0
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (accepted) {
+                        Thread.sleep(350)
+                        if (mediaId < 0 && probeType in effectiveTypes(ctx, AudioAttributes.USAGE_MEDIA)) mediaId = id
+                        if (probedCalls < 0 && probeType in effectiveTypes(ctx, AudioAttributes.USAGE_VOICE_COMMUNICATION)) {
+                            probedCalls = id
+                        }
+                    }
+                    try {
+                        clearPreferred(svc, id)
+                    } catch (_: Throwable) {
+                    }
+                    Thread.sleep(100)
+                }
+                Thread.sleep(300)
+            }
+
+            val (finalCalls, callsSrc) = when {
+                callsId >= 0 -> Pair(callsId, "من النظام (mCommunicationStrategyId)")
+                probedCalls >= 0 -> Pair(probedCalls, "فحص تجريبي")
+                else -> Pair(FALLBACK_CALLS, "تخمين من تجاربك السابقة")
+            }
+            val (finalMedia, mediaSrc) =
+                if (mediaId >= 0) Pair(mediaId, "فحص تجريبي") else Pair(FALLBACK_MEDIA, "تخمين من تجاربك السابقة")
+
+            Prefs.setStrategy(ctx, Category.MEDIA, finalMedia, mediaSrc)
+            Prefs.setStrategy(ctx, Category.CALLS, finalCalls, callsSrc)
+            r.line("اكتُشف: الوسائط ← مسار $finalMedia ($mediaSrc)")
+            r.line("اكتُشف: المكالمات ← مسار $finalCalls ($callsSrc)")
+            if (callsId >= 0 && probedCalls >= 0 && callsId != probedCalls) {
+                r.line("تنبيه: الفحص التجريبي وجد المكالمات على المسار $probedCalls بينما ذكر النظام $callsId")
+            }
+        } catch (t: Throwable) {
+            val u = unwrap(t)
+            r.fail("${u.javaClass.simpleName}: ${u.message}")
+        }
+        return r
+    }
+
+    // ---------- Applying ----------
+
+    private fun pin(svc: Any, id: Int, devices: List<Any>, label: String): String {
+        val status = setPreferred(svc, id, devices)
+        return if (status == 0) "✓ $label" else "✗ $label (رمز الحالة $status)"
+    }
+
+    /** Applies one dropdown choice to one strategy. The result starts with ✓, ✗ or •. */
+    private fun applyKey(ctx: Context, svc: Any, id: Int, key: String): String {
+        return try {
+            when {
+                key == K_DEFAULT -> {
+                    clearPreferred(svc, id)
+                    "✓ افتراضي (يتبع النظام)"
+                }
+                key == K_SPEAKER -> pin(svc, id, listOf(attrs(TYPE_SPEAKER, "")), "مكبر الجوال")
+                key == K_EARPIECE -> pin(svc, id, listOf(attrs(TYPE_EARPIECE, "")), "سماعة الأذن")
+                key == K_HEARING -> {
+                    val h = hearingDevices(ctx)
+                    if (h.isEmpty()) {
+                        clearPreferred(svc, id)
+                        "• السماعة غير ظاهرة للنظام الآن، تُرك الافتراضي"
+                    } else {
+                        pin(svc, id, h.map { attrs(it.type, it.address) }, "السماعة الطبية")
+                    }
+                }
+                key.startsWith("dev:") -> {
+                    val parts = key.split(":", limit = 3)
+                    val type = parts.getOrNull(1)?.toIntOrNull()
+                    val addr = parts.getOrNull(2) ?: ""
+                    if (type == null) "✗ خيار غير مفهوم: $key"
+                    else pin(svc, id, listOf(attrs(type, addr)), "${typeName(type)} $addr".trim())
+                }
+                else -> "✗ خيار غير معروف: $key"
+            }
+        } catch (t: Throwable) {
+            "✗ ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}"
+        }
+    }
+
+    /**
+     * Applies the saved choices. Does nothing until the user has acted once, unless [force] is true.
+     * Safe to call repeatedly.
+     */
+    fun applyAll(ctx: Context, force: Boolean = false): Report {
+        if (!force && !Prefs.armed(ctx)) {
+            val r = Report()
+            r.line("التطبيق لا يطبّق شيئاً حتى تختار من قائمة أو تضغط «تطبيق الآن».")
+            return r
+        }
         val result = doApply(ctx)
         Prefs.setLastLog(ctx, result.toString())
         return result
@@ -265,82 +367,31 @@ object Router {
             return r
         }
         try {
+            if (Prefs.strategyId(ctx, Category.MEDIA) < 0 || Prefs.strategyId(ctx, Category.CALLS) < 0) {
+                r.line("أول تطبيق: أكتشف أرقام المسارات الحقيقية من النظام...")
+                val d = discover(ctx)
+                r.line(d.toString())
+                if (!d.ok) r.ok = false
+            }
             val svc = audioService()
-            val hearing = hearingDevices(ctx)
-            r.line("السماعات الطبية الظاهرة للنظام: ${hearing.size}")
-            val hearingAttrs = hearing.map { attrs(it.type, it.address) }
-            val speaker = attrs(TYPE_SPEAKER, "")
-            val earpiece = attrs(TYPE_EARPIECE, "")
-
-            allStrategies() // only to learn where the strategy list comes from
-            r.line("مصدر قائمة المسارات: $strategySource")
-
-            // One strategy can serve several usages (ringtone + alarm, or even media + system sounds).
-            // The sounds the switch controls (media, calls) win, so they can never be forced to the speaker
-            // by an unrelated sound sharing their strategy.
-            val perStrategy = LinkedHashMap<Int, Triple<String, Target, Boolean>>()
-            for (rule in rules(ctx)) {
-                val s = strategyFor(rule.usage)
-                if (s == null) {
-                    r.fail("لم أجد مساراً لـ ${rule.label}")
-                    continue
+            val on = Prefs.toHearing(ctx)
+            r.line(if (on) "الوضع: مفعّل (اختياراتك في القائمتين)" else "الوضع: مطفأ (الوسائط من المكبر، المكالمات من سماعة الأذن)")
+            for (cat in Category.values()) {
+                val id = Prefs.strategyId(ctx, cat)
+                val key = when (cat) {
+                    Category.MEDIA -> if (on) Prefs.mediaKey(ctx) else K_SPEAKER
+                    Category.CALLS -> if (on) Prefs.callsKey(ctx) else K_EARPIECE
                 }
-                val id = strategyId(s)
-                r.line("  ${rule.label} ← مسار ${strategyName(s)} ($id)")
-                val old = perStrategy[id]
-                if (old == null || (rule.primary && !old.third)) {
-                    if (old != null) r.line("  ملاحظة: «${old.first}» تشترك في المسار نفسه فتتبع «${rule.label}»")
-                    perStrategy[id] = Triple(rule.label, rule.target, rule.primary)
-                } else if (old.third && !rule.primary) {
-                    r.line("  ملاحظة: «${rule.label}» تشترك في المسار نفسه فتتبع «${old.first}»")
-                }
+                val label = if (cat == Category.MEDIA) "الوسائط" else "المكالمات"
+                val res = applyKey(ctx, svc, id, key)
+                if (res.startsWith("✗")) r.fail("$label (مسار $id): ${res.removePrefix("✗ ")}")
+                else r.line("$label (مسار $id): $res")
             }
-
-            for ((id, entry) in perStrategy) {
-                val (label, target, _) = entry
-                try {
-                    val status = when {
-                        target == Target.HEARING && hearingAttrs.isEmpty() -> {
-                            clearPreferred(svc, id)
-                            r.line("• $label ← لا توجد سماعة ظاهرة، تُرك التوجيه الافتراضي")
-                            continue
-                        }
-
-                                                target == Target.HEARING && label == "المكالمات" -> {
-                            // أندرويد 17: تثبيت المكالمات على السماعة يرسلها إلى الجوال،
-                            // والوضع الافتراضي يستخدم السماعة أصلاً، فنزيل التثبيت فقط.
-                            clearPreferred(svc, id)
-                            r.line("✓ $label ← الوضع الافتراضي (يستخدم السماعة)")
-                            continue
-                        }
-                                                
-                        target == Target.HEARING -> setPreferred(svc, id, hearingAttrs)
-                        target == Target.EARPIECE -> setPreferred(svc, id, listOf(earpiece))
-                        else -> setPreferred(svc, id, listOf(speaker))
-                    }
-                    val where = when (target) {
-                        Target.HEARING -> "السماعة الطبية"
-                        Target.EARPIECE -> "سماعة الأذن"
-                        Target.SPEAKER -> "مكبر الجوال"
-                    }
-                    if (status == 0) r.line("✓ $label ← $where")
-                    else r.fail("$label ← $where (رمز الحالة $status)")
-                } catch (t: Throwable) {
-                    r.fail("$label: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}")
-                }
-            }
-
-            // Verification: what the system will really use now (type 23 = hearing aid, 2 = phone speaker).
-            val am = ctx.getSystemService(AudioManager::class.java)
-            for (rule in rules(ctx)) {
-                try {
-                    val devs = am.getAudioDevicesForAttributes(
-                        AudioAttributes.Builder().setUsage(rule.usage).build()
-                    )
-                    r.line("  تحقق ${rule.label}: " + if (devs.isEmpty()) "لا شيء" else devs.joinToString { "type=${it.type}" })
-                } catch (_: Throwable) {
-                }
-            }
+            Thread.sleep(450)
+            r.line(
+                "المخرج الفعلي الآن: الوسائط ← ${effectiveText(ctx, AudioAttributes.USAGE_MEDIA)}" +
+                    " | المكالمات ← ${effectiveText(ctx, AudioAttributes.USAGE_VOICE_COMMUNICATION)}"
+            )
         } catch (t: Throwable) {
             val u = unwrap(t)
             r.fail("${u.javaClass.simpleName}: ${u.message}")
@@ -349,23 +400,25 @@ object Router {
         return r
     }
 
-    /** Removes every routing preference this app set, restoring Android's defaults. */
-    fun clearAll(): Report {
+    /** Stops the app from applying anything and removes the pins it (or older versions) may have set. */
+    fun clearAll(ctx: Context): Report {
         val r = Report()
+        Prefs.setArmed(ctx, false)
         if (!permissionGranted()) {
-            r.fail("Shizuku غير جاهز")
+            r.fail("Shizuku غير جاهز: أُوقف التطبيق التلقائي، لكن لم أستطع مسح التثبيتات الحالية")
             return r
         }
         try {
             val svc = audioService()
-            for (s in allStrategies()) {
+            val ids = (setOf(0, 1, 4, 5) + Prefs.strategyId(ctx, Category.MEDIA) + Prefs.strategyId(ctx, Category.CALLS))
+                .filter { it >= 0 }
+            for (id in ids) {
                 try {
-                    clearPreferred(svc, strategyId(s))
-                } catch (t: Throwable) {
-                    r.fail("${strategyName(s)}: ${unwrap(t).message}")
+                    clearPreferred(svc, id)
+                } catch (_: Throwable) {
                 }
             }
-            if (r.ok) r.line("✓ أُعيد التوجيه الافتراضي لكل أنواع الصوت")
+            r.line("✓ أُزيلت تثبيتات التطبيق وأُوقف التطبيق التلقائي. الصوت الآن بيد النظام.")
         } catch (t: Throwable) {
             r.fail("${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}")
         }
@@ -380,26 +433,23 @@ object Router {
     } catch (t: Throwable) {
         "تعذّر سرد الطرق: ${t.message}"
     }
-    /** Runs `dumpsys audio` as the shell user through Shizuku and keeps only the routing-related lines. */
+
+    // ---------- Diagnostics ----------
+
     private fun systemDump(): String {
         if (!permissionGranted()) return "Shizuku غير جاهز"
         return try {
-            val m = Shizuku::class.java.getDeclaredMethod(
-                "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
-            )
-            m.isAccessible = true
-            val p = m.invoke(null, arrayOf("sh", "-c", "dumpsys audio"), null, null) as Process
-            val text = p.inputStream.bufferedReader().readText()
-            p.waitFor()
+            val text = runShell("dumpsys audio")
             val re = Regex("communication|preferred|owner|speakerphone|hearing", RegexOption.IGNORE_CASE)
-            val lines = text.lines().filter { re.containsMatchIn(it) }
-            lines.take(160).joinToString("\n") { it.trim().take(220) } +
-                if (lines.size > 160) "\n... (${lines.size - 160} سطراً إضافياً)" else ""
+            val lines = text.lines()
+                .filter { re.containsMatchIn(it) && !it.contains("NonDefaultForStrategy") }
+            lines.take(120).joinToString("\n") { it.trim().take(220) } +
+                if (lines.size > 120) "\n... (${lines.size - 120} سطراً إضافياً)" else ""
         } catch (t: Throwable) {
             "تعذّر: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}"
         }
     }
-    
+
     /** A report the user can copy and send back for debugging. */
     fun diagnostics(ctx: Context): String {
         val sb = StringBuilder()
@@ -419,47 +469,43 @@ object Router {
         } catch (t: Throwable) {
             sb.appendLine("error: ${t.message}")
         }
-        sb.appendLine("== Strategies ==")
-        try {
-            val list = allStrategies()
-            sb.appendLine("المصدر: $strategySource")
-            list.forEach { sb.appendLine("id=${strategyId(it)} name=${strategyName(it)}") }
-        } catch (t: Throwable) {
-            sb.appendLine("error: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}")
-        }
-        sb.appendLine("== الإعداد الحالي: المفتاح=${if (Prefs.toHearing(ctx)) "السماعة" else "الجوال"} ==")
-        sb.appendLine("== آخر تطبيق للقواعد ==")
+        sb.appendLine("== إعدادات التطبيق ==")
+        sb.appendLine("armed=${Prefs.armed(ctx)} المفتاح=${if (Prefs.toHearing(ctx)) "مفعّل" else "مطفأ"}")
+        sb.appendLine("قائمة الوسائط=${Prefs.mediaKey(ctx)} قائمة المكالمات=${Prefs.callsKey(ctx)}")
+        sb.appendLine("مسار الوسائط=${Prefs.strategyId(ctx, Category.MEDIA)} (${Prefs.strategySource(ctx, Category.MEDIA)})")
+        sb.appendLine("مسار المكالمات=${Prefs.strategyId(ctx, Category.CALLS)} (${Prefs.strategySource(ctx, Category.CALLS)})")
+        sb.appendLine("== آخر تطبيق ==")
         sb.appendLine(Prefs.lastLog(ctx).ifEmpty { "(لم يُطبَّق بعد)" })
-        sb.appendLine("== الجهاز المفضّل المثبّت حالياً لكل مسار ==")
+        sb.appendLine("== التثبيتات الحالية في النظام (المسارات 0-12) ==")
         try {
             val svc = audioService()
-            val iface = Class.forName("android.media.IAudioService")
-            val get = iface.getMethod("getPreferredDevicesForStrategy", Int::class.javaPrimitiveType)
-            for (s in allStrategies()) {
-                val id = strategyId(s)
-                val devs = get.invoke(svc, id) as List<*>
-                sb.appendLine("${strategyName(s)}($id): " + if (devs.isEmpty()) "لا شيء" else devs.joinToString { it.toString() })
+            val get = Class.forName("android.media.IAudioService")
+                .getMethod("getPreferredDevicesForStrategy", Int::class.javaPrimitiveType)
+            var any = false
+            for (id in 0..12) {
+                val devs = try {
+                    get.invoke(svc, id) as List<*>
+                } catch (_: Throwable) {
+                    emptyList<Any?>()
+                }
+                if (devs.isNotEmpty()) {
+                    any = true
+                    sb.appendLine("$id: " + devs.joinToString { describe(it) })
+                }
             }
+            if (!any) sb.appendLine("لا شيء")
         } catch (t: Throwable) {
             sb.appendLine("error: ${unwrap(t).javaClass.simpleName}: ${unwrap(t).message}")
         }
-        sb.appendLine("== المخرج الفعلي الذي يختاره النظام لكل نوع صوت ==")
-        try {
-            val am = ctx.getSystemService(AudioManager::class.java)
-            listOf(
-                "وسائط" to AudioAttributes.USAGE_MEDIA,
-                "مكالمات" to AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                "رنين" to AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
-                "منبه" to AudioAttributes.USAGE_ALARM,
-                "إشعار" to AudioAttributes.USAGE_NOTIFICATION
-            ).forEach { (name, usage) ->
-                val devs = am.getAudioDevicesForAttributes(AudioAttributes.Builder().setUsage(usage).build())
-                sb.appendLine("$name: " + if (devs.isEmpty()) "لا شيء" else devs.joinToString { "type=${it.type}" })
-            }
-        } catch (t: Throwable) {
-            sb.appendLine("error: ${t.javaClass.simpleName}: ${t.message}")
-        }
-                sb.appendLine("== حالة الصوت الآن ==")
+        sb.appendLine("== المخرج الفعلي الذي يختاره النظام ==")
+        listOf(
+            "وسائط" to AudioAttributes.USAGE_MEDIA,
+            "مكالمات" to AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            "رنين" to AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+            "منبه" to AudioAttributes.USAGE_ALARM,
+            "إشعار" to AudioAttributes.USAGE_NOTIFICATION
+        ).forEach { (name, usage) -> sb.appendLine("$name: ${effectiveText(ctx, usage)}") }
+        sb.appendLine("== حالة الصوت الآن ==")
         try {
             val am = ctx.getSystemService(AudioManager::class.java)
             sb.appendLine("mode=${am.mode} (0 عادي، 2 مكالمة هاتف، 3 مكالمة تطبيق)")
@@ -470,7 +516,6 @@ object Router {
         }
         sb.appendLine("== dumpsys audio (مفلتر) ==")
         sb.appendLine(systemDump())
-        
         sb.appendLine("== IAudioService ==")
         sb.appendLine(listPreferredMethods())
         sb.appendLine("== Android ==")
